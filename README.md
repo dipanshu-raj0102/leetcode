@@ -34,8 +34,11 @@ in each language is saved in that folder, for example as `solution.c`,
 that share an extension use distinct filenames, such as `solution.mysql.sql`
 and `solution.postgresql.sql`. The progress table counts solved problems once.
 
-To sync locally first, use the Python entry point.
+The Python entry point automatically commits synced changes locally. Use
+`--no-commit` to update files without making a commit. Unchanged solutions
+reuse the local cache when the LeetCode submission ID and file contents match.
 
 ```sh
-.venv/bin/python sync_questions.py valid-parentheses merge-intervals
+uv run python sync_questions.py
+uv run python sync_questions.py --no-commit valid-parentheses merge-intervals
 ```

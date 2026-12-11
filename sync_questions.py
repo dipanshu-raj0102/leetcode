@@ -1,10 +1,13 @@
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import sleep
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -20,6 +23,7 @@ NUMBERED = re.compile(rf"[0-9]{{4,}}-({SLUG})")
 PLACEHOLDER = "Add any notes or explanations about your solution here."
 
 GRAPHQL_URL = "https://leetcode.com/graphql/"
+CACHE_NAME = ".leetcode-sync-cache.json"
 
 QUESTION_QUERY = """
 query questionData($titleSlug: String!) {
@@ -196,23 +200,47 @@ def latest_accepted_submissions(credentials, questions):
         offset += len(submissions)
 
 
-def fetch_accepted_code(submission_id, slug, filename, credentials):
-    data = query_leetcode(
-        credentials, "submissionDetails", SUBMISSION_QUERY, {"submissionId": submission_id}
-    )
-    detail = data["submissionDetails"]
-    if (
-        not detail
-        or str(detail["statusCode"]) != "10"
-        or detail["question"]["titleSlug"] != slug
-        or solution_filename(detail["lang"]["name"]) != filename
-    ):
-        raise RuntimeError(f"Could not verify accepted submission {submission_id} for {slug}")
+class SubmissionVerificationError(RuntimeError):
+    pass
 
-    code = detail["code"]
-    if not isinstance(code, str) or not code.strip():
-        raise RuntimeError(f"LeetCode returned no code for accepted submission {submission_id}")
-    return code.encode("utf-8")
+
+def fetch_accepted_code(submission_id, slug, filename, credentials):
+    failure = "no submission details"
+    for attempt in range(3):
+        if attempt:
+            sleep(attempt)
+        try:
+            data = query_leetcode(
+                credentials, "submissionDetails", SUBMISSION_QUERY, {"submissionId": submission_id}
+            )
+        except (requests.ConnectionError, requests.Timeout) as error:
+            failure = str(error)
+            continue
+        except requests.HTTPError as error:
+            status = error.response.status_code
+            if status != 429 and status < 500:
+                raise
+            failure = f"HTTP {status}"
+            continue
+
+        detail = data["submissionDetails"] or {}
+        verdict = detail.get("statusCode")
+        actual_slug = (detail.get("question") or {}).get("titleSlug")
+        language = (detail.get("lang") or {}).get("name")
+        code = detail.get("code")
+        if (
+            str(verdict) == "10"
+            and actual_slug == slug
+            and language
+            and solution_filename(language) == filename
+            and isinstance(code, str)
+            and code.strip()
+        ):
+            return code.encode("utf-8")
+        failure = f"verdict {verdict!r}, problem {actual_slug!r}, language {language!r}"
+    raise SubmissionVerificationError(
+        f"Could not verify accepted submission {submission_id} for {slug} ({failure})"
+    )
 
 
 def clean_markdown(content):
@@ -306,12 +334,57 @@ def write_file(path, content):
             temp_path.unlink(missing_ok=True)
 
 
+def load_cache(path):
+    if path.is_symlink():
+        raise RuntimeError(f"Expected a regular cache file at {path}")
+    try:
+        cache = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return cache if isinstance(cache, dict) else {}
+
+
+def matches_cache(path, entry, submission_id):
+    if not isinstance(entry, list) or len(entry) != 2 or entry[0] != submission_id:
+        return False
+    if path.is_symlink() or not path.is_file():
+        return False
+    return entry[1] == sha256(path.read_bytes()).hexdigest()
+
+
+def download_solutions(latest, directories, credentials, cache):
+    pending = []
+    downloaded = {}
+    failures = {}
+    for (slug, filename), (_, submission_id) in sorted(latest.items()):
+        target = directories.get(slug)
+        if target:
+            path = target / filename
+            entry = cache.get(path.relative_to(REPO).as_posix())
+            if matches_cache(path, entry, submission_id):
+                continue
+        pending.append((slug, filename, submission_id))
+
+    print(
+        f"{len(latest)} accepted solutions. Downloading {len(pending)}, "
+        f"reusing {len(latest) - len(pending)} verified files.",
+        flush=True,
+    )
+    for slug, filename, submission_id in pending:
+        try:
+            downloaded[slug, filename] = fetch_accepted_code(submission_id, slug, filename, credentials)
+        except SubmissionVerificationError as error:
+            failures[slug, filename] = error
+
+    return downloaded, failures
+
+
 def sync_question(slug, directories, credentials):
     target = directories.get(slug)
     if target:
         readme = target / "README.md"
         if not is_placeholder(readme_text(readme)):
-            return readme
+            return readme, None
 
     print(f"Fetching question: {slug}", flush=True)
     question = fetch_question(slug, credentials)
@@ -324,12 +397,27 @@ def sync_question(slug, directories, credentials):
 
     target.mkdir(exist_ok=True)
     readme = target / "README.md"
-    write_file(readme, build_readme(question).encode("utf-8"))
+    content = build_readme(question).encode("utf-8")
+    write_file(readme, content)
     directories[slug] = target
-    return readme
+    return readme, content
 
 
-def update_progress(directories):
+def with_progress_table(readme, table):
+    updated, found = re.subn(
+        r"^\| Difficulty \| Count \|\n(?:\|[^\n]+\|\n?)+",
+        table,
+        readme,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if found:
+        return updated
+    heading = readme.rstrip() or "# LeetCode Progress"
+    return heading + "\n\n" + table
+
+
+def update_progress(directories, auto_commit):
     counts = dict.fromkeys(("Easy", "Medium", "Hard"), 0)
     unknown = 0
     for directory in directories.values():
@@ -354,18 +442,15 @@ def update_progress(directories):
         f"| Total      | {sum(counts.values())} |",
     ]
     readme = REPO / "README.md"
-    original = readme_text(readme)
-    updated, found = re.subn(
-        r"^\| Difficulty \| Count \|\n(?:\|[^\n]+\|\n?)+",
-        "\n".join(table) + "\n",
-        original,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    if not found:
-        heading = original.rstrip() or "# LeetCode Progress"
-        updated = heading + "\n\n" + "\n".join(table) + "\n"
+    table = "\n".join(table) + "\n"
+    updated = with_progress_table(readme_text(readme), table)
     write_file(readme, updated.encode("utf-8"))
+    if auto_commit:
+        committed = git("show", "HEAD:README.md", check=False, capture=True)
+        if updated == with_progress_table(committed.stdout, table):
+            return True
+        print("Leaving README.md out of the commit because it has edits outside the progress table.")
+    return False
 
 
 def git(*args, check=True, capture=False):
@@ -391,25 +476,30 @@ def upstream():
     raise RuntimeError("Configure an upstream remote branch before publishing.")
 
 
-def publish(paths, remote, ref):
-    git("add", "--intent-to-add", "--", *paths)
-    diff = git("diff", "--quiet", "HEAD", "--", *paths, check=False)
-    if diff.returncode == 1:
-        git("commit", "--only", "-m", "Sync LeetCode problems", "--", *paths)
-    else:
+def commit(paths):
+    staged = set(git("diff", "--cached", "--name-only", "-z", capture=True).stdout.split("\0"))
+    deferred = sorted(staged.intersection(paths))
+    if deferred:
+        print("Preserving staged changes in " + ", ".join(deferred), flush=True)
+        paths = [path for path in paths if path not in staged]
+    if paths:
+        git("add", "--intent-to-add", "--", *paths)
+        diff = git("diff", "--quiet", "HEAD", "--", *paths, check=False)
+        if diff.returncode == 1:
+            git("commit", "--only", "-m", "Sync LeetCode problems", "--", *paths)
+            return
         diff.check_returncode()
-        print("No new LeetCode changes to commit.", flush=True)
-
-    # Also retry pushing a sync commit left behind by a failed push.
-    git("push", "--", remote, f"HEAD:{ref}")
+    print("No new LeetCode changes to commit.", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Sync your latest accepted LeetCode solutions by language.")
     parser.add_argument("questions", nargs="*", type=parse_question, help="LeetCode problem URLs or slugs")
-    parser.add_argument(
+    commit_mode = parser.add_mutually_exclusive_group()
+    commit_mode.add_argument(
         "--publish", action="store_true", help="commit and push to the current branch's upstream"
     )
+    commit_mode.add_argument("--no-commit", action="store_true", help="sync files without committing")
     args = parser.parse_args()
 
     try:
@@ -434,27 +524,43 @@ def main():
                 raise RuntimeError(f"Multiple numbered folders for {slug}")
             directories[slug] = directory
 
-        solutions = {}
-        for (slug, filename), (_, submission_id) in sorted(latest.items()):
-            solutions.setdefault(slug, {})[filename] = submission_id
+        cache_path = REPO / CACHE_NAME
+        cache = load_cache(cache_path)
+        downloaded, failures = download_solutions(latest, directories, credentials, cache)
 
         paths = []
-        for slug, submissions in solutions.items():
-            print(f"Syncing {slug} ({len(submissions)} languages)", flush=True)
-            contents = {
-                filename: fetch_accepted_code(submission_id, slug, filename, credentials)
-                for filename, submission_id in submissions.items()
-            }
-            readme = sync_question(slug, directories, credentials)
-            paths.append(readme.relative_to(REPO).as_posix())
-            for filename, code in contents.items():
-                file = readme.parent / filename
-                write_file(file, code)
-                paths.append(file.relative_to(REPO).as_posix())
+        verified = latest.keys() - failures.keys()
+        for slug in sorted({slug for slug, _ in verified}):
+            readme, content = sync_question(slug, directories, credentials)
+            relative = readme.relative_to(REPO).as_posix()
+            if content is not None:
+                cache[relative] = [None, sha256(content).hexdigest()]
+            if matches_cache(readme, cache.get(relative), None):
+                paths.append(relative)
 
-        update_progress(directories)
+        for slug, filename in sorted(verified):
+            submission_id = latest[slug, filename][1]
+            path = directories[slug] / filename
+            relative = path.relative_to(REPO).as_posix()
+            code = downloaded.get((slug, filename))
+            if code is not None:
+                write_file(path, code)
+                cache[relative] = [submission_id, sha256(code).hexdigest()]
+            elif not matches_cache(path, cache.get(relative), submission_id):
+                raise RuntimeError(f"{relative} changed during sync. Rerun to verify it.")
+            paths.append(relative)
+
+        write_file(cache_path, (json.dumps(cache, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+        if failures:
+            for failure in failures.values():
+                print(failure, file=sys.stderr)
+            raise RuntimeError(f"{len(failures)} downloads failed. Verified files are saved for the next run.")
+        if update_progress(directories, auto_commit=not args.no_commit):
+            paths.append("README.md")
+        if not args.no_commit:
+            commit(paths)
         if destination:
-            publish(["README.md", *paths], *destination)
+            git("push", "--", destination[0], f"HEAD:{destination[1]}")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Sync failed: {error}", file=sys.stderr)
         return 1
