@@ -8,4 +8,9 @@ if not test -x "$python"
     exit 1
 end
 
-exec "$python" "$root/sync_questions.py" --publish $argv
+"$python" "$root/sync_questions.py" --publish $argv
+or exit $status
+
+for file in "$root"/*.cpp
+    rm -f -- "$file"
+end
