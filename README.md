@@ -3,9 +3,9 @@
 | Difficulty | Count |
 |------------|--------|
 | Easy       | 54 |
-| Medium     | 28 |
+| Medium     | 29 |
 | Hard       | 3 |
-| Total      | 85 |
+| Total      | 86 |
 
 ## Sync to GitHub
 
